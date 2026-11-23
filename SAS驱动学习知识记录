@@ -76,3 +76,54 @@ struct scsi_device（孙节点/叶子）：代表最终的 LUN（逻辑单元）
 底层驱动（LLD）                       硬件控制器（HBA）         寄存器、DMA、中断、把 scsi_cmnd 发到物理总线                                            块层队列调度、文件系统语义、磁盘容量逻辑
 添加适配器 & 设备探测（中层主导）      拓扑与对象发现            分配 Scsi_Host、发 INQUIRY 探测、创建 scsi_target / scsi_device                        把磁盘暴露成 /dev/sdX、把块 bio 翻译成 READ/WRITE CDB
 SCSI 磁盘驱动（sd）                   磁盘语义与块层对接         发 READ CAPACITY 拿容量/扇区大小、注册 gendisk、将块层请求翻译为 SCSI 读写 CDB           底层 PCIe/SAS/USB 传输细节、控制器级硬件复位
+
+6：sas驱动的函数？
+mpt3sas_transport_port_remove
+在port中移除相应的sas地址的phy
+在整个删除流程中的位置
+_scsih_remove_device()                    mpt3sas_scsih.c:12962
+ ├─ _lsi_sasdrv_fast_dev_del()            第 12990 行  ← 宇视快速通道①
+ ├─ _scsih_ublock_io_device()             第 12992 行  解除 IO 阻塞
+ ├─ mpt3sas_transport_port_remove()       ★第 12999 行★ ← 本函数
+ │   ├─ 清拓扑表、清 phy 记录
+ │   ├─ _lsi_sasdrv_fast_dev_del()        第 1209 行  ← 宇视快速通道②（本次日志第 57 行）
+ │   ├─ sas_port_delete()                 第 1213 行  删除 SCSI 传输层端口
+ │   └─ _lsi_sasdrv_dev_del()             第 1230 行  ← 宇视正常通道（日志第 61 行）
+ ├─ printk("removing handle")             第 13004 行
+ └─ SW_KFREE(sas_device->serial_number)   第 13025 行
+
+ 7：scsi号的理解？
+ Host : Channel : Target : LUN
+  H  :    C    :   T    :  L
+第几个 SCSI 主机控制器
+该控制器上的第几个通道（总线）
+通道上的第几个目标设备
+目标设备内的第几个逻辑单元
+
+8：常用的存储标准命令？
+lsblk -o NAME,HCTL,SIZE,TYPE,TRAN,ROTA,SCHED,MODEL 可以看磁盘的所有属性信息
+
+lsscsi -t 显示sas地址和hctl地址
+
+ls /sys/class/sas_expander/
+smp_discover /dev/bsg/expander-2:0 可以看expander的连接磁盘的方式
+
+lsscsi -g | grep enclosu 找expander也就是ses节点
+sg_ses --page=0x01 /dev/sg4 读取配置页（型号、厂商、支持的页面）
+
+smartctl -a /dev/sdb           # 全部
+
+性能测试（`fio` / `dd` / `iostat`）
+# 顺序读（最接近大文件拷贝）
+fio --name=seqread --filename=/dev/sdb --direct=1 --rw=read \
+    --bs=1M --iodepth=32 --numjobs=1 --runtime=30 --time_based --group_reporting
+# 顺序读（务必加 iflag=direct）
+dd if=/dev/sdb of=/dev/null bs=1M count=1000 iflag=direct
+iostat -x 1              # 每秒刷新，扩展统计
+
+iotop -o                 看有io的进程
+modinfo mpt3sas         看模块的参数
+
+cat /proc/interrupts | grep mpt3sas
+cat /proc/irq/65/smp_affinity  查看中断相关 
+
