@@ -19,3 +19,20 @@ all:
 clean:
         make -C /lib/modules/$(shell uname -r)/build M=$(PWD) clean
 
+2）宇视的编译方法
+内核编译
+	[root@c_ucs2_new kernel_make]# tar -xvf linux-5.4.20.tar.xz
+
+	[root@c_ucs2_new kernel_make]# sh build_k.sh build linux-5.4.20 linux_kernel_5.4.20/
+	[root@c_ucs2_new kernel_make]# cd linux-5.4.20/
+	[root@c_ucs2_new linux-5.4.20]# mv config-5.4.20 .config
+	[root@c_ucs2_new linux-5.4.20]# make -j32 bzImage
+
+	[root@c_ucs2_new linux-5.4.20]# ll arch/x86/boot/bzImage
+
+	[root@lenovo07148 boot]# ll /boot/vmlinuz-5.4.20
+	把bzImage mv成vmlinuz-5.4.20
+	把bzImage mv成vmlinuz-5.4.20替换到具体设备上
+模块编译：
+make -C /usr/src/kernels/linux-5.4.20 M=/home/lichengjuan/kernel_make/linux-5.4.20/drivers/i2c modules
+
