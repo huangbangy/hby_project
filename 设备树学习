@@ -1,0 +1,25 @@
+1:设备树？
+device tree
+
+2:dts dtc dtb
+源码 工具 目标文件
+
+3：make uImage?
+make zImage arm 专有，gzip 压缩 + 自解压头 + 0x016F2818 魔数用于识别
+make uImage zImage 外面再包一层 U-Boot 头（64 字节），供 U-Boot 的 bootm 命令识别
+
+make bzImage是x86才独有的
+
+4：：加一块新板子
+必须做三件事：也就是写dts，修改makefile 的 dtb-y 里加一行
+确认 Kconfig 里那个 CONFIG_SOC_MYCHIP 是 y（否则 dtb-$(CONFIG_...) 展开为空）
+
+编译后的 DTB 位于源码树中的哪个目录
+arch/arm/boot/dts/
+
+5：定义分为预定义和标准定义（如 compatible）
+
+6:动作	物理内存从哪来	谁分配物理页
+kmalloc / alloc_pages	从 buddy 系统新分配物理页	内核，动态分配
+ioremap / devm_ioremap_esource	物理地址早就存在（外设寄存器、BAR）	根本不需要分配
+devm_ioremap_resource 只是把已经存在的物理地址“建个窗口”，让 CPU 能通过虚拟地址访问它。它不分配任何物理内存。

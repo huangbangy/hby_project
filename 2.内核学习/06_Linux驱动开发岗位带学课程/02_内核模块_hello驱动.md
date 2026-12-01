@@ -128,11 +128,11 @@ hby_hello: module unloaded
 
 ## 5. 常见错误
 
-| 现象 | 原因 | 处理 |
-| --- | --- | --- |
-| `build: No such file` | 没有内核 headers | 安装 `linux-headers-$(uname -r)` |
-| `Operation not permitted` | 权限或 Secure Boot | 用 sudo，或换普通测试虚拟机 |
-| `Invalid module format` | 模块和当前内核版本不匹配 | 在目标机器重新编译 |
+| 现象                        | 原因                     | 处理                               |
+| --------------------------- | ------------------------ | ---------------------------------- |
+| `build: No such file`     | 没有内核 headers         | 安装 `linux-headers-$(uname -r)` |
+| `Operation not permitted` | 权限或 Secure Boot       | 用 sudo，或换普通测试虚拟机        |
+| `Invalid module format`   | 模块和当前内核版本不匹配 | 在目标机器重新编译                 |
 
 ## 6. 面试表达
 
@@ -145,4 +145,3 @@ Linux 驱动可以编成内核模块，以 .ko 文件形式在运行时加载。
 1. 修改日志内容，重新编译加载。
 2. 把 init 返回值改成 `-EINVAL`，观察 `insmod` 报错。
 3. 执行 `modinfo hello_drv.ko`，记录输出。
-

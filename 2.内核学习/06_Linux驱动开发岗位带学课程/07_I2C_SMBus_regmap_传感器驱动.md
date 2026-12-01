@@ -156,12 +156,12 @@ i2c_smbus_write_word_data()
 
 ## 6. 常见问题
 
-| 现象 | 排查 |
-| --- | --- |
-| probe 不进 | compatible、I2C 控制器 status、设备地址 |
-| 读写失败 `-ENXIO` | 设备地址错、硬件未上电、SCL/SDA 问题 |
-| 数据不对 | endian、寄存器宽度、量程配置、转换延时 |
-| 偶发 timeout | 总线被拉低、时钟过快、硬件干扰 |
+| 现象                | 排查                                    |
+| ------------------- | --------------------------------------- |
+| probe 不进          | compatible、I2C 控制器 status、设备地址 |
+| 读写失败 `-ENXIO` | 设备地址错、硬件未上电、SCL/SDA 问题    |
+| 数据不对            | endian、寄存器宽度、量程配置、转换延时  |
+| 偶发 timeout        | 总线被拉低、时钟过快、硬件干扰          |
 
 ## 7. 面试表达
 
@@ -175,4 +175,3 @@ I2C 驱动里 adapter 表示控制器，client 表示某个从设备，driver �
 2. 画出 `cat in_voltage0_raw` 到 I2C 寄存器读取的路径。
 3. 阅读一个 hwmon I2C 驱动，比如 `lm75.c`。
 4. 整理 I2C 设备 probe 不进的排查清单。
-

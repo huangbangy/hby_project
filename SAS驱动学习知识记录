@@ -127,3 +127,9 @@ modinfo mpt3sas         看模块的参数
 cat /proc/interrupts | grep mpt3sas
 cat /proc/irq/65/smp_affinity  查看中断相关 
 
+9：堆栈怎么定位
+1）dmesg 找到第一处异常，不要被后面的雪崩日志带偏。
+2）看 call trace 锁定函数，faddr2line 换算到源码行。
+3）用 RIP 反汇编确认是哪条指令，用 CR2 判断是空指针（0x0）还是野指针（乱地址）还是 DMA 越界。
+4）如果是设备报错，再查总线状态，确认是驱动写错了寄存器，还是链路/硬件先出的问题。
+

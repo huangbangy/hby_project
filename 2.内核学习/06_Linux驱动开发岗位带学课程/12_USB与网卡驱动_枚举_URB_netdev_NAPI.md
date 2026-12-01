@@ -62,12 +62,12 @@ usb_free_urb
 
 ## 3. USB 常见问题
 
-| 现象 | 排查 |
-| --- | --- |
-| 设备不枚举 | 供电、线缆、hub、descriptor |
+| 现象       | 排查                                   |
+| ---------- | -------------------------------------- |
+| 设备不枚举 | 供电、线缆、hub、descriptor            |
 | 驱动不绑定 | vid/pid、interface class、已有驱动占用 |
-| 传输失败 | endpoint、方向、长度、超时 |
-| 拔出崩溃 | disconnect 路径没有停止 URB |
+| 传输失败   | endpoint、方向、长度、超时             |
+| 拔出崩溃   | disconnect 路径没有停止 URB            |
 
 ## 4. 网卡驱动主线
 
@@ -149,4 +149,3 @@ USB 驱动由 USB core 根据设备描述符和 usb_device_id 匹配，probe 中
 2. 阅读一个网卡驱动的 `net_device_ops`。
 3. 画出网卡收包的 DMA + 中断 + NAPI 路径。
 4. 总结 USB disconnect 为什么容易出并发问题。
-
