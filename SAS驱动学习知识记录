@@ -133,3 +133,588 @@ cat /proc/irq/65/smp_affinity  查看中断相关
 3）用 RIP 反汇编确认是哪条指令，用 CR2 判断是空指针（0x0）还是野指针（乱地址）还是 DMA 越界。
 4）如果是设备报错，再查总线状态，确认是驱动写错了寄存器，还是链路/硬件先出的问题。
 
+10：IO下发直到错误处理
+IO 命令下发（scsih_qcmd → 固件）
+  │
+  │  超时定时器到期（如 30s），固件没回
+  ▼
+scsi_timeout → eh_timed_out
+  ├─ （SAS3 宇视版）返回 BLK_EH_DONE ──► 不进 EH，伪造 sense 上报，等真实完成【终止】
+  └─ （SAS2/上游）没这回调 ──► result=DID_TIME_OUT，scsi_eh_scmd_add
+                                host->host_failed++，唤醒 EH 线程
+  │
+  ▼ EH 线程启动，shost_recovery=1（qcmd 从此返回 HOST_BUSY）
+  │
+  ├─ get_sense：有 sense？ ──► 解析重发【结束】
+  │
+  ├─ _scsih_abort（一条条试）
+  │     ├─ SUCCESS + TUR OK ──► 重投命令【结束】
+  │     ├─ SUCCESS + TUR 失败 ──► 升级 ★
+  │     └─ FAILED（RAID/TM失败）──► 升级 ★★
+  │
+  ├─ _scsih_dev_reset（对设备下发 device reset TM）
+  │     └─ SUCCESS + TUR OK ──► 恢复，重投【结束】；否则继续
+  ├─ _scsih_target_reset
+  ├─ （bus reset：本驱动没实现，跳过）
+  └─ _scsih_host_reset（整卡 diag reset，所有命令冲刷重投）
+
+11:自己看的mpt3sas_scsih的源码解析  
+代码基准：mpt35sas/mpt3sas_scsih.c（约 19902 行，宇视定制版 mpt3sas 驱动的 SCSI 主机层） 阅读方法：本篇按"先总体框架 → 再具体内容"组织。第一部分建立全局认知（不用看代码），第二部分按功能块逐段拆解。 姊妹篇：2_SAS模块详细.md（初始化/IO/热插拔/私有扩展总览）、mpt3sas_base.c 详解 标注约定：✅ 已逐行核实　⚠️ 疑似缺陷，勿模仿　❌ 常见误解
+
+第一部分　总体框架
+1.1 文件定位：这个文件在整个驱动里扮演什么角色
+                        内核
+        ┌─────────────────────────────────────┐
+        │  块层 / SCSI 中间层                   │
+        └──────────────▲──────────────────────┘
+                       │ scsi_host_templlate 回调
+        ┌──────────────┴──────────────────────┐
+        │  mpt3sas_scsih.c   ← 本文件          │  "怎么和内核说话"
+        │  （SCSI 主机层：设备/IO/事件/恢复）    │
+        └──────────────▲──────────────────────┘
+                       │ mpt3sas_base_* 接口 + mpt_callbacks 反向回调
+        ┌──────────────┴──────────────────────┐
+        │  mpt3sas_base.c                      │  "怎么和芯片说话"
+        │  （硬件抽象层：PCI/内存池/中断/MPI）   │
+        └──────────────▲──────────────────────┘
+                       │ 寄存器 / DMA / 中断
+                  SAS 3.5 芯片（SAS3408/3816 等）
+
+一句话定位：
+
+scsih.c 是内核 SCSI 中间层与硬件之间的翻译官。 上游它实现 scsi_host_template 的全部回调；下游它把 SCSI 语义翻译成 MPI 消息，交给 base.c 发给芯片。
+与 base.c 的分工边界：
+
+问题	归属
+这个 IO 的 CDB 是什么、SCSI 状态怎么解释？	scsih.c
+这个 SMID 对应哪块内存、怎么写门铃？	base.c
+这个 SAS 地址对应哪个设备？	scsih.c
+DMA 池怎么分、中断怎么注册？	base.c
+插拔盘之后该建/删什么设备？	scsih.c
+回复描述符怎么从 RDPQ 里取出来？	base.c
+
+.2 全貌地图（按功能分区）
+文件按功能大致分成 22 个区，掌握这个地图后，看到任何行号都能立刻判断它在干什么：
+
+#	分区	行号范围	内容
+1	头部	1-600	include、宏、19 个 module_param、全局 ioc 链表、回调索引变量
+2	启动设备/拓扑工具	602-970	boot device 匹配、port/vphy 查找
+3	设备对象查找与增删	974-2050	四类设备链表的 get/add/remove
+4	SML 回调	2055-3550	target_alloc / slave_alloc / slave_configure / bios_param
+5	SML 错误处理 + TM	3595-4460	eh_abort / eh_device_reset / eh_host_reset、issue_tm
+6	固件事件队列管理	4489-4700	fw_event_add / requeue / cleanup
+7	设备 IO 阻塞	4770-5350	block/unblock 单个设备或全部设备
+8	TM 收发 + 事件前置检查	5379-6420	tm_tr_send/complete、拓扑删除事件合并
+9	IO 提交与完成 ★	6421-9075	scsih_qcmd / _scsih_io_done（全文件最长函数）
+10	端口/PHY/Expander	9076-10200	port 表、vphy、expander 增删
+11	内部命令与设备探测	10205-12600	TUR / INQUIRY / ATA16 / check_disable_security
+12	设备添加/删除	12604-13040	_scsih_add_device / _scsih_remove_device
+13	固件事件处理函数族	13037-15500	各 _scsih_*_event
+14	复位后重扫	15506-16700	mark_responding / scan_for_devices_after_reset / reset_handler
+15	事件工作线程	16711-17190	_mpt3sas_fw_work（大 switch）/ event_callback
+16	宇视私有（散布）	多处	#ifdef UNIVIEW_STORWARE_INTERFACE 共 34 处
+17	关机与 remove	17360-17820	scsih_remove / scsih_shutdown
+18	设备发现入口	17821-18420	_scsih_probe_devices 及子函数
+19	scsi_host_template ★	18424-18560	两个驱动模板
+20	_scsih_probe ★	18662-19229	probe 全流程（约 568 行）
+21	PM 与 AER	19231-19490	suspend/resume + PCIe 错误恢复
+22	文件尾	19514-19900	pci_table / pci_driver / scsih_init / module_init
+
+按行号找代码的口诀：
+
+前缀	                                              文件内位置	   干什么
+_scsih_add/remove_*	                             12000-13000	设备增删
+_scsih_*_event	                                     13000-15500	固件事件处理
+scsih_qcmd / _scsih_io_done	                     6400-9100	        IO 路径
+_scsih_tm_* / _scsih_abort / _scsih_dev_reset	     3500-6400	        错误恢复
+_scsih_probe_* / _scsih_scan_*	                     17800-18400	设备发现
+mpt3sas_scsih_*（无下划线前缀）	散布	供其他文件调用的公开接口
+
+1.3 核心数据结构（都在 mpt3sas_base.h）
+① struct MPT3SAS_ADAPTER（base.h:1695）—— 每张卡一个
+
+probe 里通过 scsi_host_alloc(template, sizeof(...)) 与 Scsi_Host 一次分配，内存紧邻：
+
+        ┌─────────────────────┬──────────────────────────┐
+shost → │  struct Scsi_Host   │  struct MPT3SAS_ADAPTER  │ ← ioc
+        └─────────────────────┴──────────────────────────┘
+                                ↑ shost_priv() 返回这里
+
+关键成员分组：
+
+组	成员
+标识	id / name（dmesg 里的 mpt3sas_cm0）/ driver_name / hba_mpi_version_belonged
+能力	is_gen35_ioc / is_aero_ioc / is_warpdrive / is_mcpu_endpoint / combined_reply_queue
+内核对象	shost / pdev / firmware_event_thread
+回调索引	scsi_io_cb_idx 等 14 个*_cb_idx
+锁	2 个 mutex + 9 个 spinlock
+设备链表	sas_device_list / pcie_device_list / raid_device_list / sas_expander_list 等 20 条
+状态	is_driver_loading / shost_recovery / remove_host / reset_in_progress
+② struct _sas_device（base.h:883）—— 一块 SAS/SATA 盘一个                                
+struct _sas_device {
+	struct list_head list;
+	struct scsi_target *starget;
+	u64	sas_address;
+	u64	device_name;
+	u16	handle;
+	u64	sas_address_parent;
+	u16	enclosure_handle;
+	u64	enclosure_logical_id;
+	u32	device_info;
+	int	id;
+	int	channel;;
+	u16	slot;
+	u8	phy;
+	u8	responding;
+	u8	fast_path;
+	u8	pfa_led_on;
+	struct kref refcount;
+	u8	*serial_number;
+	...
+	struct hba_port *port;
+	struct sas_rphy *rphy;
+};
+
+重点字段：
+
+字段	用途
+handle	固件侧的设备句柄（16 位），MPI 消息里用它
+sas_address	设备 SAS 地址（全局唯一），驱动侧定位用它
+sas_address_parent	父设备地址 —— 定位物理槽位必需（不同 expander 下 phy 号会重复）
+slot / enclosure_handle	机框内槽位号，点灯/定位用
+responding	复位后存活标记（见 15506 区）
+refcount	kref 引用计数 —— 链表遍历与释放竞争的保护
+
+③ struct scsiio_tracker（base.h:1243）—— 每个 IO 一个
+struct scsiio_tracker {
+	u16	smid;
+	struct scsi_cmnd *scmd;
+	u8	cb_idx;
+	u8	direct_io;
+	struct list_head chain_list;
+	u16     msix_io;
+};
+★ 关键：模板里 .cmd_size = sizeof(struct scsiio_tracker)（scsih.c:18536）， 即每个 scsi_cmnd 的末尾都附带一块 tracker 内存。
+scmd 与 smid 由此互相可达： scsi_cmd_priv(scmd) 拿 tracker → tracker->scmd 回拿 scmd。
+
+④ struct fw_event_work —— 一条固件事件一个
+
+字段：event（事件码）、ioc、fabric、device_pg0、work/delayed_work、refcount。 事件对象通过 _scsih_fw_event_get/_put（479/490）做 kref 管理，
+处理期间设备可能已被移除，靠引用计数保证安全。
+
+1.4 四类设备链表与"两套视图"
+驱动自己维护一份完整拓扑，不依赖 SCSI 中间层的设备树：
+
+链表	成员结构	何时加入	何时移到主链表
+sas_device_init_list	_sas_device	加载期 _scsih_add_device:12894	PORT_ENABLE_COMPLETE → _scsih_probe_devices 处理后
+sas_device_list	_sas_device	运行期发现	—
+pcie_device_init_list / _list	_pcie_device	同上（NVMe）	同上
+raid_device_list	_raid_device	IR 卷事件	—
+sas_expander_list	_sas_node	发现 expander	—
+enclosure_list	_enclosure_node	机框事件	—
+为什么要有 init_list： 驱动加载时固件会一次性上报几十个设备。若每发现一个就 scsi_add_device，SCSI 层会立刻为每个设备起扫描线程发 INQUIRY，造成 IO 风暴。所以先攒进 init_list，等 PORT_ENABLE_COMPLETE 后由 _scsih_probe_devices 批量注册。
+
+这就是 ioc->is_driver_loading = 1 这个标志存在的意义（probe 步骤 10 置位，_mpt3sas_fw_work:16788 清零）。
+
+1.5 回调索引机制 —— base 与 scsih 的"暗线"
+问题：中断在 base.c 里触发，但完成处理在 scsih.c。base 不能 include scsih，怎么反向调用？
+
+答案：函数指针表 + 索引绑定 SMID。
+
+static MPT_CALLBACK	mpt_callbacks[MPT_MAX_CALLBACKS];
+注册发生在模块加载时（scsih_init，scsih.c:19703-19741），共 14 个：
+
+cb_idx 变量	注册的函数	对应哪类命令
+scsi_io_cb_idx	_scsih_io_done	SCSI IO（读写）
+tm_cb_idx	_scsih_tm_done	SCSI Task Management
+base_cb_idx	mpt3sas_base_done	base 内部命令（复位等）
+port_enable_cb_idx	mpt3sas_port_enable_done	PORT_ENABLE
+transport_cb_idx	mpt3sas_transport_done	transport 内部命令
+scsih_cb_idx	_scsih_done	scsih 内部命令（TUR/INQUIRY 等）
+config_cb_idx	mpt3sas_config_done	配置页读写
+ctl_cb_idx / ctl_tm_cb_idx / ctl_diag_cb_idx	ctl 系	ioctl 管理命令
+tm_tr_cb_idx	_scsih_tm_tr_complete	Target Reset
+tm_tr_volume_cb_idx	_scsih_tm_volume_tr_complete	卷 Target Reset
+tm_tr_internal_cb_idx	_scsih_tm_internal_tr_complete	内部 Target Reset
+tm_sas_control_cb_idx	_scsih_sas_control_complete	SAS IO Unit Control
+完整闭环（背下来）：
+① scsih_init()   scsi_io_cb_idx = mpt3sas_base_register_callback_handler(_scsih_io_done)
+                 → mpt_callbacks[N] = _scsih_io_done
+② probe()        ioc->scsi_io_cb_idx = scsi_io_cb_idx                 (scsih.c:18885)
+③ 提交 IO        smid = mpt3sas_base_get_smid_scsiio(ioc, cb_idx, scmd)
+                 → scsiio_tracker[smid].cb_idx = N                    (scsih.c:7140)
+④ 中断到达       cb_idx = _base_get_cb_idx(ioc, smid)                 (base.c:2210)
+⑤ 间接调用       mpt_callbacks[N](ioc, smid, msix_index, reply)       (base.c:2426)
+好处：完成路径上零 if/switch —— 判断"这是谁的回复"靠查表，O(1)。
+
+smid 编号区间也参与查找：[1, scsiio_depth] 查 scsiio_tracker、高优先级段查 hpr_lookup、内部命令段查 internal_lookup，smid=0 专用于异步事件。
+
+1.6 两个 scsi_host_template（scsih.c:18424 / 18489）
+MPI2 代和 MPI25/26 代各一份模板，回调几乎相同，差异只有 proc_name、sg_tablesize 和后者多出的几项：
+static struct scsi_host_template mpt3sas_driver_template = {
+	.module                         = THIS_MODULE,
+	.name                           = "Fusion MPT SAS Host",
+	.proc_name                      = MPT3SAS_DRIVER_NAME,
+	.queuecommand                   = scsih_qcmd,
+	.target_alloc                   = _scsih_target_alloc,
+	.slave_alloc                    = _scsih_slave_alloc,
+	.slave_configure                = _scsih_slave_configure,
+	.target_destroy                 = _scsih_target_destroy,
+	.slave_destroy                  = _scsih_slave_destroy,
+	.scan_finished                  = _scsih_scan_finished,
+	.scan_start                     = _scsih_scan_start,
+	.change_queue_depth             = _scsih_change_queue_depth,
+	.eh_abort_handler               = _scsih_abort,
+	.eh_device_reset_handler        = _scsih_dev_reset,
+	.eh_target_reset_handler        = _scsih_target_reset,
+	.eh_host_reset_handler          = _scsih_host_reset,
+	.bios_param                     = _scsih_bios_param,
+	.can_queue                      = 1,
+	.this_id                        = -1,
+	.sg_tablesize                   = MPT3SAS_SG_DEPTH,
+	.max_sectors                    = 32767,
+	.cmd_per_lun                    = 7,
+	.sdev_groups                    = mpt3sas_dev_groups,
+	.track_queue_depth              = 1,
+	.cmd_size           = sizeof(struct scsiio_tracker),
+    .eh_timed_out       = _scsih_timed_out,  /*added by w00411 for SAD18150*/
+	.map_queues			= scsih_map_queues,
+	.mq_poll			= mpt3sas_blk_mq_poll,
+};
+
+逐项解读（必背的 6 项）：
+字段	                         值	                                              说明
+.queuecommand	             scsih_qcmd	IO 提交入口，块层每发一个命令调它一次
+.eh_abort_handler 等三个	—	                                         错误恢复三级：命令→设备→主机
+.can_queue	               1	                                        ❌ 别被骗：这只是模板占位，真实值在 attach 里算（base.c:8839），通常上万
+.cmd_size	             sizeof(scsiio_tracker)	                        ★ 每个 scmd 附带 tracker，是 smid↔scmd 互查的基础
+.scan_start / .scan_finished	—	                                        SCSI 层异步扫描的启动/完成探测
+.scan_start / .scan_finished	—	                                        SCSI 层异步扫描的启动/完成探测
+.slave_configure	   _scsih_slave_configure	                        每个 sdev 创建后调用，设队列深度/TLR/SSU
+宇视差异项：.eh_timed_out = _scsih_timed_out（只加在 mpt3sas 模板，SAD18150）—— 命令超时时可自定义处理，而不是默认的中止。
+
+.shost_groups 的条件编译（18465-18467）是 h10235 的适配记录：内核 5.0 起移除了 scsi_host_template.shost_groups，主机属性改由 shost_attrs 提供，所以 <5.0 才编译这一行。
+
+1.7 生命周期总览
+insmod mpt35sas.ko
+  └─ module_init → _mpt3sas_init (19815)
+       ├─ mpt3sas_ctl_init()          建 /dev/mpt2ctl、/dev/mpt3ctl
+       ├─ scsih_init() (19682)        ★ 注册 14 个回调 + 宇视私有子系统
+       └─ pci_register_driver(&mpt3sas_driver) (19659)
+            │
+            │  每发现一张卡 ↓
+            └─ _scsih_probe (18662)    14 步初始化 → 见 2_SAS模块详细.md 1.2
+                 ├─ scsi_host_alloc
+                 ├─ mpt3sas_base_attach      ← 硬件活了  
+                 ├─ scsi_add_host            ← 内核认了
+                 └─ scsi_scan_host           ← 异步扫描开始
+                      │
+                      │  后台事件驱动 ↓
+                      ├─ PORT_ENABLE_COMPLETE → _scsih_probe_devices → 盘出现
+                      ├─ TOPOLOGY_CHANGE_LIST → 插拔盘处理
+                      └─ ...（_mpt3sas_fw_work 大 switch）   
+
+rmmod
+  └─ module_exit → _mpt3sas_exit (19878)
+       ├─ pci_unregister_driver → scsih_remove (17604)   见 2.11
+       ├─ scsih_exit (19758)    释放 14 个回调 + sas_release_transport
+       └─ mpt3sas_ctl_exit()     
+
+1.8 六个关键设计模式（看懂它们就看懂了这个文件）
+
+#	模式	在哪里	解决什么
+1	函数指针表依赖倒置	mpt_callbacks[] + 14 个 cb_idx	base 反调 scsih 而不依赖它
+2	一次分配 host+ioc	scsi_host_alloc(template, sizeof(ioc))	生命周期绑定、零开销互查
+3	ordered workqueue	firmware_event_thread（19038）	固件事件严格按序处理，禁止并发乱序
+4	init_list 延迟注册	sas_device_init_list	加载期批量发现，避免 IO 风暴
+5	responding 存活标记	复位后先全标记 0，应答者置 1，没标记的删除	复位后增量式对账（15506 区）
+6	kref 引用计数	_sas_device.refcount / fw_event	链表遍历期间设备被并发删除的安全问题
+
+第二部分　具体内容
+2.1 文件头部（1-600）
+内容	行号	说明
+include	1-104	74-78 行是 #ifdef UNIVIEW_STORWARE_INTERFACE 私有头（lsi_sas3_drv.h / ssc_md5.h）
+IO_SCSI_IOC_DEV_ADD_DELAY	83	值 1000ms，补报延迟
+RAID_CHANNEL / PCIE_CHANNEL	106 / 108	通道号约定（PCIe 设备走独立 channel）
+前向声明	110-158	
+LIST_HEAD(mpt3sas_ioc_list)	161	全局 ioc 链表
+DEFINE_SPINLOCK(gioc_lock)	163	保护上面的链表
+回调索引变量	172-181	scsi_io_cb_idx 等 14 个
+test_errno 等	194-211	宇视 IO 错误注入开关（见 2.12）
+19 个 module_param	195-338	max_sectors(228) / max_lun(248) / disable_eedp(278) / host_tagset_enable(337) 等
+fw_event kref 函数	441-490	fw_event_work_free / _get / _put
+_scsih_set_debug_level	570	module_param_call，运行时改 logging_level
+注：_scsih_scan_finished_flag 不在本文件定义，定义在 lsi_sas3_interf.c:38（声明 mpt3sas_base.h:2534）。本文件只在 _mpt3sas_fw_work:16889 读它。
+
+2.2 模块生命周期：scsih_init / scsih_exit
+scsih_init（19682-19750）—— 被 _mpt3sas_init 调用，做三件事：
+
+	mpt3sas_base_initialize_callback_handler();
+
+	 /* queuecommand callback hander */
+	scsi_io_cb_idx = mpt3sas_base_register_callback_handler(_scsih_io_done);
+        初始化回调表（19700）
+       注册 14 个完成回调（19703-19741，清单见 1.5）
+       宇视私有初始化（19688 _lsi_sasdrv_debug_init 建 sysfs、19694 resethostfunc_reigis 注册复位接口）+ mpt3sas_init_debugfs(19747)
+
+scsih_exit（19758-19806）—— 对称释放：
+
+逐个 mpt3sas_base_release_callback_handler(xxx_cb_idx)（19772-19786）
+raid_class_release（按 hbas_to_enumerate 决定释放哪个模板的 raid class）
+sas_release_transport(mpt3sas_transport_template)
+宇视 _lsi_sasdrv_debug_exit / _interf_exit
+对称性检查：init 注册 14 个，exit 释放 14 个，一个不多一个不少。这类"注册/释放对"是内核模块最容易出 bug 的地方，读代码时应主动配对核对。
+
+2.3 _scsih_probe（18662-19229）
+14 步全流程已在 2_SAS模块详细.md 1.2 详述，此处只列必须记住的骨架：
+
+1 判代次(18676) → 2 代次过滤(18685) → 3 scsi_host_alloc(18737/18771)
+→ 4 型号识别(18783) → 5 挂全局链表+绑cb_idx(18874) → 6 锁+链表(18917)
+→ 7 shost限制(18958) → 8 fw_event队列(19038) → 9 phy队列(19060⚠️)
+→ 10 mpt3sas_base_attach(19080★) → 11 EEDP+队列数(19102)
+→ 12 scsi_add_host(19179) → 13 scsi_scan_host(19197，异步) → 14 debugfs(19210)
+
+三个不能违反的顺序：
+scsi_host_alloc 在 attach 前 —— 要先有 ioc 内存
+attach 在 scsi_add_host 前 —— 注册后内核立刻可能扫描，而 INQUIRY 需要内存池和中断已就绪
+scsi_scan_host 是异步的 —— probe 返回 0 ≠ 盘已就绪，要等 PORT_ENABLE_COMPLETE
+
+2.4 设备管理：四类链表的操作
+查找（974-1200 区）：
+
+函数	行号	用途
+mpt3sas_get_sdev_by_addr	1143	按 SAS 地址查（最常用）
+mpt3sas_get_sdev_by_handle	1194	按 handle 查
+mpt3sas_scsih_scsi_lookup_get	2214	按 smid 取在途 scmd
+增删对（每类设备都有 add / init_add / remove 三个）：
+
+设备	add	init_add	remove
+SAS	_scsih_sas_device_add(1325)	_scsih_sas_device_init_add(1380)	_scsih_device_remove_by_handle(1254)
+PCIe	_scsih_pcie_device_add(1713)	_scsih_pcie_device_init_add(1765)	_scsih_pcie__device_remove_from_sml(13542)
+RAID	_scsih_raid_device_add(1880)	—	_scsih_raid_device_remove(1918)
+Expander	_scsih_expander_node_add(2038)	—	_scsih_expander_node_remove(17360)
+add vs init_add 的区别就是 1.4 说的"两套视图"：init_add 挂 *_init_list 等批量处理，add 直接挂主链表并注册到 SCSI 层。
+
+2.5 设备发现：完整链路
+入口不是 probe，而是固件事件：
+固件上报 TOPOLOGY_CHANGE_LIST
+  → _base_async_event (base.c, smid=0)
+    → mpt3sas_scsih_event_callback (16980)   ← base 调 scsih 的事件入口
+      → _scsih_fw_event_add (4489)           ← 打包成 fw_event 投入 ordered 队列
+          → _scsih_sas_topology_change_event (13140)
+            → _scsih_add_device (12604)
+              ├─ mpt3sas_config_get_sas_device_pg0(12623) 只读这一页
+              ├─ 宇视 9252 升级检查(12670)
+              ├─ _scsih_check_disable_security(12822) ← MD5 认证
+              └─ 挂 init_list 或主链表(12894-12897)            
+
+PORT_ENABLE 完成（16774）
+  → ioc->is_driver_loading = 0 (16788)
+  → _scsih_probe_devices (18206)
+      ├─ _scsih_probe_sas (18052) → mpt3sas_transport_port_add(18063) ← SAS 盘进 SCSI 层
+      └─ _scsih_probe_pcie (18153) → scsi_add_device(18169)         ← NVMe 进 SCSI 层
+  → 宇视 DEU 补报 (16816)
+  ❌ 常见误解："_scsih_add_device 里调 scsi_add_device"。 不在。SAS 设备进 transport 层走 mpt3sas_transport_port_add，有两处调用点：
+
+运行期热插拔：_scsih_sas_device_add:1347 —— 挂主链表后当场直通 transport 层，/dev/sdX 立刻出现
+驱动加载期：_scsih_probe_sas:18063 —— 设备先在 init_list 排队，等 PORT_ENABLE_COMPLETE 后批量接入 只有 PCIe（NVMe）才直接用 scsi_add_device（18169）。
+另一个易错点：_scsih_add_device 返回 0 不代表成功（放弃、查重命中、成功都返回 0）； 只有返回 1 才表示"设备没就绪，事件重投"。见 2_SAS模块详细.md 或源码 12603-12953。
+
+_scsih_add_device 的返回值语义（容易看错）：
+返回	含义	后续
+0	处理完成	—
+1	设备没就绪（如 UA）	调用方 requeue，延迟重试
+
+2.6 IO 提交：scsih_qcmd（6955-7245）
+注意函数名无前导下划线。它是 .queuecommand 回调，块层每发一个命令调一次。
+主干（按执行顺序）：
+
+行号	动作
+6975	调试打印 scsi_print_command
+6988-7007	target/hostdata 无效、设备 handle 无效 → DID_NO_CONNECT + scsi_done
+7018-7030	host recovery 中的 TUR → 伪造 UA sense（0x29/0x07）
+7034	shost_recovery / link reset → SCSI_MLQUEUE_HOST_BUSY
+7049	tm_busy / sdev blocked → SCSI_MLQUEUE_DEVICE_BUSY
+7062-7068	SATL 串行化 _scsih_set_satl_pending（SATA 直通命令不能并发）
+7102-7107	按 sc_data_direction 定 mpi_control：READ/WRITE/NODATATRANSFER
+7140	smid = mpt3sas_base_get_smid_scsiio(ioc, ioc->scsi_io_cb_idx, scmd)
+7159	mpi_request = mpt3sas_base_get_msg_frame(ioc, smid) ← 拿到请求帧内存
+7169-7199	填 Function / DevHandle / DataLength / SenseBuffer / LUN / CDB
+7207	ioc->build_sg_scmd(ioc, scmd, smid, pcie_device) ← 函数指针填 SGE
+7216	无数据 → ioc->build_zero_len_sge
+7225-7238	提交：fast path 用 put_smid_fast_path，否则 put_smid_scsi_io
+返回值三态（块层据此决定重试策略）：
+返回	含义
+0	已提交给硬件
+SCSI_MLQUEUE_HOST_BUSY	控制器没资源（SMID 用尽/recovery），块层稍后重发
+SCSI_MLQUEUE_DEVICE_BUSY	设备忙（TM 进行中），块层稍后重发
+两个函数指针的来源（base.c attach 时按芯片代次绑定）：
+指针	MPI2（SAS2.0）	MPI25/26（SAS3.0+）
+build_sg_scmd	_base_build_sg_scmd（MPI 原生 SGE）	_base_build_sg_scmd_ieee（IEEE SGE，支持 NVMe PRP）
+put_smid_scsi_io	_base_put_smid_scsi_io（64 位描述符 + 自旋锁）	_base_put_smid_scsi_io_atomic（原子门铃，无锁）
+❌ 常见误解："qcmd 里区分 blk-mq/scsi-mq"。qcmd 内部没有任何 blk-mq 分支，blk-mq 只体现在模板的 .map_queues（18374）和 probe 的 nr_hw_queues 上。
+
+2.7 IO 完成：_scsih_io_done（7951-9067，全文件最长函数）
+签名与返回值语义：
+
+static u8 _scsih_io_done(struct MPT3SAS_ADAPTER *ioc, u16 smid, u8 msix_index, u32 reply)
+返回	含义
+1	没释放 SMID —— 中断处理者（_base_process_reply_queue）会替它释放
+0	已自行释放 SMID（正常完成或已重下发）
+看这个函数先抓主干，主干只有 20 行；后面 900 行都是异常分支和宇视注入代码。
+主干：
+
+行号	动作
+7966	mpt3sas_scsih_scsi_lookup_get 取 scmd，NULL → return 1
+7977	mpt3sas_base_get_reply_virt_addr 取回复帧
+8009-8031	direct_io 失败 → 改卷重下发（return 0，不释放 SMID）
+8072	scsi_set_resid
+8085-8101	AUTOSENSE：拷 sense（memcpy(scmd->sense_buffer, sense_data, sz)）
+8103-8227	switch (ioc_status) ← 核心
+8272	scsi_dma_unmap(scmd)
+8284-9053	宇视 test_errno 注入大段（约 780 行）⚠️
+9064-9066	mpt3sas_base_free_smid → scmd->scsi_done(scmd) → return 0
+switch (ioc_status) 完整分支表：
+
+case	处理
+BUSY / INSUFFICIENT_RESOURCES	SAM_STAT_BUSY
+SCSI_DEVICE_NOT_THERE	DID_NO_CONNECT
+SCSI_IOC_TERMINATED	分 log_info：0x31110630 按重试次数分 DID_NO_CONNECT
+SCSI_IOC_TERMINATED	分 log_info：0x31110630 按重试次数分 DID_NO_CONNECT/DID_SOFT_ERROR；0x32010081 → requeue/reset；RAID_CHANNEL → requeue/reset
+SCSI_TASK_TERMINATED / SCSI_EXT_TERMINATED	mpt3sas_set_requeue_or_reset
+SCSI_RESIDUAL_MISMATCH	DID_SOFT_ERROR 或 (DID_OK | scsi_status)
+SCSI_DATA_UNDERRUN	DID_OK | scsi_status，按 underflow/AUTOSENSE_FAILED 等细分
+SCSI_DATA_OVERRUN → fallthrough RECOVER_ERROR/SUCCESS	DID_OK | scsi_status
+EEDP_GUARD/REF_TAG/APP_TAG_ERROR	_scsih_eedp_error_handling
+其余（INVALID_SGL/INTERNAL_ERROR/... 共 10 项）	DID_SOFT_ERROR
+❌ 没有 SAS_OPEN_FAILED 这个 case（全目录 0 命中）。
+DID_xxx vs SAM_STAT_xxx 的区别（新手必看）：
+
+DID_* 是传输层/主机层错误（scmd->result 高 16 位）—— 命令根本没到设备或链路有问题
+SAM_STAT_* 是设备返回的 SCSI 状态（低 8 位）—— 设备收到了命令并给出了答复
+
+2.8 固件事件处理
+入口（16980）mpt3sas_scsih_event_callback 是 base 事件分发的回调，它做过滤后调 _scsih_fw_event_add 入队。
+
+_mpt3sas_fw_work（16711-16940）的大 switch（16726 起）完整 case 表：
+case	行号	处理函数
+MPT3SAS_PROCESS_TRIGGER_DIAG	16727	诊断触发
+MPT3SAS_REMOVE_UNRESPONDING_DEVICES	16732	删除未响应设备 + 复位后重扫
+MPT3SAS_PORT_ENABLE_COMPLETE	16774	清 is_driver_loading + probe_devices + 宇视补报
+MPT3SAS_TURN_ON_PFA_LED	16825	_scsih_turn_on_pfa_led（SMART 预测故障点灯，宏值 0xFFFC@394）
+MPI2_EVENT_SAS_TOPOLOGY_CHANGE_LIST	16831	_scsih_sas_topology_change_event（插拔盘主入口）
+MPI2_EVENT_SAS_DEVICE_STATUS_CHANGE	16840	设备状态变化
+MPI2_EVENT_SAS_DISCOVERY	16847	发现开始/结束
+MPI2_EVENT_SAS_DEVICE_DISCOVERY_ERROR	16851	发现错误
+MPI2_EVENT_SAS_BROADCAST_PRIMITIVE	16855	广播原语（SATA 错误恢复等）
+MPI2_EVENT_SAS_ENCL_DEVICE_STATUS_CHANGE	16859	机框变化
+MPI2_EVENT_IR_*（3 个）	16862-16871	板载 RAID 卷/成员盘/操作状态
+MPT3SAS_IOC_DEV_DELAY_ADD	16876	宇视：延迟补报
+MPT3SAS_IOC_RESETHOST	16886	宇视：复位主机
+MPI2_EVENT_PCIE_*（3 个）	16909-16915	NVMe/PCIe 设备
+
+两个可靠的小规律：
+
+拓扑类事件处理失败都会 _scsih_fw_event_requeue(ioc, fw_event, 1000) 延迟 1 秒重投 —— 看到连续重复日志多半是这个
+事件处理函数命名规律：_scsih_<事件名小写>_event，按 case 名直接 grep 就能找到
+
+2.9 错误恢复：TM 与 reset
+三级错误处理（SCSI 中间层按超时/失败程度逐级升级）：
+
+级别	回调	函数	行号
+1 命令级	.eh_abort_handler	_scsih_abort	4055
+2 设备级	.eh_device_reset_handler	_scsih_dev_reset	4156
+2.5 target 级	.eh_target_reset_handler	_scsih_target_reset	4246
+3 主机级	.eh_host_reset_handler	_scsih_host_reset	4451
+TM 下发核心：mpt3sas_scsih_issue_tm（3779）—— 构造 MPI2_SCSI_TASK_MANAGE_REQUEST，拿 SMID、填 TaskType/TaskMID，走 put_smid_default 提交，完成回调是 tm_tr_cb_idx 对应的 _scsih_tm_tr_complete（5513）——真正的恢复动作（重扫拓扑、解阻塞设备）在那里。
+复位总入口：mpt3sas_scsih_reset_handler（16642），分三阶段被 base 调用：
+
+阶段	做什么
+MPT3_IOC_PRE_RESET	冲刷在途命令（mpt3sas_scsih_flush_running_cmds）
+MPT3_IOC_AFTER_RESET	base 侧已清 outstanding，这里准备重扫
+MPT3_IOC_DONE_RESET	全量重扫：_scsih_scan_for_devices_after_reset（16286）
+复位后对账机制（15506-16593 区，设计很精巧）：
+
+① _scsih_prep_device_scan (15506)   把所有设备的 responding 清 0
+② _scsih_scan_for_devices_after_reset (16286)
+     逐个读配置页，对还在线的设备调 mark_responding_xxx 置 1
+③ _scsih_remove_unresponding_devices (16135)
+     responding 仍为 0 的设备 = 复位后已不在 → 删除
+好处：不需要"先删光再重建"，只删除真正消失的设备，业务中断时间最短。
+
+2.10 设备 IO 阻塞 / 解阻塞（4770-5350）
+拓扑变化时先把设备"挂起"再处理，避免对正在消失的设备下发 IO：
+
+函数	行号	用途
+_scsih_internal_device_block / _unblock	4770 / 4804	单个 sdev
+_scsih_block_io_to_children_attached_to_ex	5266	阻塞某 expander 下所有子设备
+_scsih_ublock_io_all_device	4870	全部解阻塞（复位完成时）
+_scsih_ublock_io_device	5125	按设备解阻塞
+scsih_qcmd 里 7049 的 SCSI_MLQUEUE_DEVICE_BUSY 正是被 block 的设备返回的。
+
+2.11 remove / shutdown 路径
+scsih_remove（17604-17747）—— rmmod 或拔卡：
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,20))
+	while (ioc->is_driver_loading)
+		ssleep(1);
+#endif
+	ioc->remove_host = 1;
+为什么先死等 is_driver_loading：异步扫描还在进行时 rmmod，RedHat 不做引用计数检查，会直接卸载，导致扫描线程访问已释放内存。所以 remove 先等加载完成（这是上游 CQ 186643 的修复，注释里写明"don't port this to upstream"）。
+
+完整清理顺序（配对核对）：
+
+#	行号	动作
+1	17634	等 is_driver_loading 清零
+2	17639	mpt3sas_wait_for_commands_to_complete（等在途 IO，最多 10 秒）
+3	17649	_scsih_fw_event_cleanup_queue
+4	17656	destroy_workqueue(firmware_event_thread)
+5	17664	宇视 phy_set_status flush + destroy
+6	17674	aero 卡回写 ioc_pg1_copy（撤销运行期对 IOC Page1 的修改）
+7	17679	_scsih_ir_shutdown（RAID 卷收尾）
+8	17682-17683	sas_remove_host + scsi_remove_host
+9	17685-17733	逐类清理：raid → pcie → sas port → expander → vphy → phy
+10	17742	mpt3sas_base_detach（对应 attach）
+11	17744	list_del(&ioc->list)（对应 18879 的 add）
+12	17746	scsi_host_put（对应 scsi_host_alloc）
+probe 和 remove 的配对关系：alloc↔put、attach↔detach、list_add↔list_del、create_workqueue↔destroy_workqueue。读 remove 代码时逐项和 probe 对齐，缺一项就是泄漏。
+
+scsih_shutdown（17756）：系统关机时调用，比 remove 轻 —— 不删设备，只把 NVMe/RAID 收尾（_scsih_nvme_shutdown 17424 / _scsih_ir_shutdown 17496），保证缓存落盘。
+
+2.12 宇视私有扩展（#ifdef UNIVIEW_STORWARE_INTERFACE，共 34 处）
+功能	行号	说明
+安全盘解锁	11428/11506/11587/11667	_scsih_ata16_identify 取安全状态 → _inquiry_vpd_sn 取序列号 → 拼 SN+"Uniview9" → MD5_Extend 生成密码 → _ata16_unlock / _disable_sec
+9252 expander 维护	10966/11030/11086	mod_update / reset / fw_update
+IO 错误注入 ⚠️	8284-9053	test_errno / test_sasaddress / test_errcount 三参数控制，26 个 case 伪造 sense，混在生产完成路径里
+DEU 补报	17183 / 16816	设备增删延迟通知上层磁盘管理模块
+resethost	19694 / 17254	上层可请求复位主机
+调试 sysfs	19688	_lsi_sasdrv_debug_init
+scan_finished_flag	读 16889	标志本体在 lsi_sas3_interf.c:38
+⚠️ 错误注入代码的位置是在 _scsih_io_done 的 out: 之后、scsi_done 之前，即每完成一个 IO 都会过一遍 switch(test_errno)。生产环境务必保证 test_errno=0。
+
+2.13 坑位清单
+#	位置	问题
+1	_scsih_probe:18803/18810	白片分支 return 1（正数）。probe 返回正数不是 errno 语义，内核按失败处理但错误码错乱
+2	_scsih_probe:19060	create_singlethread_workqueue(ioc->phy_set_status) —— 把字段自身（此时为 NULL）当 name 传入
+3	_scsih_scan_finished:18303	宇视版本直接 return 1，后面 18306-18369 死代码
+4	_scsih_io_done:8284-9053	780 行错误注入混在生产完成路径
+5	scsih_remove:17634	while (is_driver_loading) ssleep(1) 无限等 —— 若加载卡死，rmmod 永久挂起
+6	_mpt3sas_fw_work:16788	is_driver_loading 在 PORT_ENABLE_COMPLETE 提前清零，此时设备尚未真正 probe 完
+
+
+3.1 常用模块参数（scsih.c 定义的部分）
+参数	行号	默认	作用
+max_sectors	228	32767	单 IO 最大扇区（实际经 probe 夹逼到 64~32767）
+max_lun	248	—	最大 LUN
+disable_eedp	278	—	关闭 DIF/DIX
+host_tagset_enable	337	—	gen35 共享 tag（多硬件队列）开关
+hbas_to_enumerate	—	-1	只枚举哪代 HBA（-1/0/1/2）
+multipath_on_hba	—	-1	HBA 内多路径开关
+test_errno / test_sasaddress / test_errcount	195/199/205	0	宇视错误注入，生产必须为 0
+
+3.4 推荐阅读顺序
+第一遍（框架）    1.6 模板 → 1.5 回调机制 → 1.7 生命周期
+第二遍（主干）    2.6 qcmd → 2.7 io_done → 2.8 事件 → 2.5 发现
+第三遍（细节）    2.9 恢复 → 2.11 remove → 2.4 设备管理
+第四遍（私有）    2.12 宇视扩展（结合 lsi_sas3_interf.c 对照读）
+配套实验建议：在测试机上 insmod 后观察 dmesg，把日志行号与本篇的流程图对照 —— mpt3sas_cm0: ... 的每一行都能对应到本篇的某个步骤。
